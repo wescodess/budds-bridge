@@ -1,0 +1,63 @@
+{
+  "name": "budds-bridge",
+  "version": "0.1.0",
+  "description": "Open-source local companion, ACP provider bridge, stdio MCP proxy, and Open Learning Track schema for the Budds Open Education Harness",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wescodess/budds-bridge.git"
+  },
+  "homepage": "https://github.com/wescodess/budds-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/wescodess/budds-bridge/issues"
+  },
+  "keywords": [
+    "budds",
+    "education-harness",
+    "mcp",
+    "acp",
+    "personal-university",
+    "fsrs",
+    "open-education",
+    "ollama",
+    "codex",
+    "claude"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "budds-bridge": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "validate:examples": "node ./dist/cli.js validate-track ./examples/tracks/cs-foundations.track.json",
+    "check": "pnpm typecheck && pnpm test && pnpm build && pnpm validate:examples"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

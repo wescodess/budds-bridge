@@ -1,0 +1,154 @@
+{
+  "schemaVersion": "budds.track.v1",
+  "slug": "cs-foundations-open-track",
+  "title": "Computer Science Foundations for Self-Directed Builders",
+  "subtitle": "Master async JavaScript execution, HTTP caching, relational SQL joins, Git history hygiene, and core data structures using open-licensed primary documentation.",
+  "domain": "computer-science",
+  "license": "CC-BY-4.0",
+  "maintainers": [
+    {
+      "name": "Budds Open Curriculum Contributors",
+      "handle": "wescodess"
+    }
+  ],
+  "recommendedWeeklyHours": 5,
+  "estimatedTotalHours": 18,
+  "sources": [
+    {
+      "id": "src-mdn-event-loop",
+      "title": "MDN Web Docs: The Event Loop & Microtask Guide",
+      "authorOrOrg": "MDN Contributors",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Execution_model",
+      "license": "CC-BY-SA-4.0",
+      "ingestionMode": "full_text_permitted",
+      "notes": "Primary open reference for call stack, microtask queue, and macrotask scheduling."
+    },
+    {
+      "id": "src-mdn-http-caching",
+      "title": "MDN Web Docs: HTTP Caching & Conditional Requests",
+      "authorOrOrg": "MDN Contributors",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching",
+      "license": "CC-BY-SA-4.0",
+      "ingestionMode": "full_text_permitted",
+      "notes": "Covers Cache-Control, ETag, If-None-Match, and 304 Not Modified."
+    },
+    {
+      "id": "src-postgres-joins",
+      "title": "PostgreSQL Documentation: Joins Between Tables",
+      "authorOrOrg": "PostgreSQL Global Development Group",
+      "url": "https://www.postgresql.org/docs/current/tutorial-join.html",
+      "license": "Open-Educational-Link-Only",
+      "ingestionMode": "link_and_summary_only",
+      "notes": "Official reference for INNER, LEFT OUTER, and self joins."
+    },
+    {
+      "id": "src-pro-git",
+      "title": "Pro Git Book (2nd Edition): Branching & Rebasing",
+      "authorOrOrg": "Scott Chacon & Ben Straub",
+      "url": "https://git-scm.com/book/en/v2",
+      "license": "CC-BY-SA-4.0",
+      "ingestionMode": "full_text_permitted",
+      "notes": "Open-licensed primary guide to Git DAGs, merging, and rebasing."
+    }
+  ],
+  "milestones": [
+    {
+      "key": "async-execution",
+      "order": 0,
+      "title": "Asynchronous Execution & Concurrency",
+      "summary": "Predict JavaScript event-loop ordering and write resilient async/await concurrency code."
+    },
+    {
+      "key": "web-and-data",
+      "order": 1,
+      "title": "HTTP Caching & Relational Queries",
+      "summary": "Reason cleanly about HTTP cache revalidation and relational SQL joins without subtle NULL or stale-data bugs."
+    },
+    {
+      "key": "version-control-mastery",
+      "order": 2,
+      "title": "Git DAGs & History Hygiene",
+      "summary": "Explain Git commit graphs and choose safely between merge and rebase workflows."
+    }
+  ],
+  "objectives": [
+    {
+      "key": "event-loop-microtasks",
+      "milestoneKey": "async-execution",
+      "order": 0,
+      "title": "Trace Microtasks vs. Macrotasks on the Event Loop",
+      "capability": "Predict exact console output ordering when mixing synchronous frames, Promise.then microtasks, and setTimeout macrotasks.",
+      "estimatedMinutes": 30,
+      "depth": "foundational",
+      "prerequisiteObjectiveKeys": [],
+      "sourceIds": ["src-mdn-event-loop"],
+      "assessmentFormat": "worked_problem",
+      "transferPromptIdea": "Given a novel 12-line snippet combining nested Promise.resolve().then and setTimeout(fn, 0), predict and justify the exact output order."
+    },
+    {
+      "key": "promise-error-propagation",
+      "milestoneKey": "async-execution",
+      "order": 1,
+      "title": "Control Async/Await Error Propagation & Parallel Settlement",
+      "capability": "Choose appropriately between Promise.all, Promise.allSettled, and try/catch boundaries for partial failure handling.",
+      "estimatedMinutes": 35,
+      "depth": "working",
+      "prerequisiteObjectiveKeys": ["event-loop-microtasks"],
+      "sourceIds": ["src-mdn-event-loop"],
+      "assessmentFormat": "code_lab_plus_defense",
+      "transferPromptIdea": "Refactor a sequential await loop fetching 5 independent endpoints so one failure does not discard the 4 successful responses."
+    },
+    {
+      "key": "http-cache-freshness",
+      "milestoneKey": "web-and-data",
+      "order": 2,
+      "title": "Trace HTTP Cache-Control Freshness & Stale States",
+      "capability": "Determine whether a client serves from local cache or contacts the origin given Cache-Control max-age and elapsed time.",
+      "estimatedMinutes": 25,
+      "depth": "foundational",
+      "prerequisiteObjectiveKeys": [],
+      "sourceIds": ["src-mdn-http-caching"],
+      "assessmentFormat": "short_explanation",
+      "transferPromptIdea": "Trace three client requests at t=0s, t=45s, and t=75s for a resource served with Cache-Control: max-age=60."
+    },
+    {
+      "key": "http-etag-revalidation",
+      "milestoneKey": "web-and-data",
+      "order": 3,
+      "title": "Explain ETag Conditional GET & 304 Not Modified",
+      "capability": "Trace how If-None-Match and HTTP 304 Not Modified revalidate stale assets without re-transmitting unchanged payloads.",
+      "estimatedMinutes": 30,
+      "depth": "working",
+      "prerequisiteObjectiveKeys": ["http-cache-freshness"],
+      "sourceIds": ["src-mdn-http-caching"],
+      "assessmentFormat": "short_explanation",
+      "transferPromptIdea": "Diagnose why a bandwidth-heavy API is resending full 2 MB JSON payloads every minute and design the ETag header exchange to fix it."
+    },
+    {
+      "key": "sql-left-vs-inner-joins",
+      "milestoneKey": "web-and-data",
+      "order": 4,
+      "title": "Distinguish INNER JOIN vs. LEFT JOIN & WHERE vs. ON Filtering",
+      "capability": "Write SQL LEFT JOIN queries that preserve unmatched left-table rows without accidentally turning them into INNER JOINs via WHERE filters.",
+      "estimatedMinutes": 35,
+      "depth": "working",
+      "prerequisiteObjectiveKeys": [],
+      "sourceIds": ["src-postgres-joins"],
+      "assessmentFormat": "code_lab_plus_defense",
+      "transferPromptIdea": "Explain why moving a right-table predicate from ON to WHERE drops unmatched rows from a LEFT JOIN result set."
+    },
+    {
+      "key": "git-dag-merge-vs-rebase",
+      "milestoneKey": "version-control-mastery",
+      "order": 5,
+      "title": "Choose Safely Between Git Merge and Git Rebase",
+      "capability": "Explain how git rebase rewrites commit SHA hashes onto a new base and identify when rewriting shared branch history is unsafe.",
+      "estimatedMinutes": 30,
+      "depth": "working",
+      "prerequisiteObjectiveKeys": [],
+      "sourceIds": ["src-pro-git"],
+      "assessmentFormat": "synthesis_memo",
+      "transferPromptIdea": "Compare recovering from a conflict during git rebase vs. git merge on a private feature branch versus a shared team branch."
+    }
+  ]
+}
