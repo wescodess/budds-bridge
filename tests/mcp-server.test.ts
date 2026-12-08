@@ -104,7 +104,7 @@ describe('BuddsMcpStdioServer & transports', () => {
       method: 'tools/call',
       params: {
         name: 'budds_manage_subject',
-        arguments: { action: 'enroll_proposal', proposedTitle: 'Linear Algebra', idempotencyKey: 'idem_subj_prev_01' },
+        arguments: { action: 'enroll_proposal', proposedTitle: 'Linear Algebra', idempotencyKey: 'test-subj-0001' },
       },
     })
     const previewData = (previewSubj?.result as { structuredContent: { status: string; confirmationToken: string } }).structuredContent
@@ -121,7 +121,7 @@ describe('BuddsMcpStdioServer & transports', () => {
           action: 'enroll_proposal',
           proposedTitle: 'Linear Algebra',
           confirmationToken: previewData.confirmationToken,
-          idempotencyKey: 'idem_subj_apply_01',
+          idempotencyKey: 'test-subj-0002',
         },
       },
     })
