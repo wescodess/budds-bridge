@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
 import path from 'node:path'
-import { BUDDS_HARNESS_MCP_CONTRACT_VERSION, BUDDS_MCP_TOOLS } from './contracts/mcp-v1.js'
+import {
+  BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+  BUDDS_MCP_TOOLS,
+  BUDDS_REMOTE_MCP_ENDPOINT_URL,
+} from './contracts/mcp-v1.js'
 import { validateBuddsTrackV1 } from './contracts/track-v1.js'
 import { BRIDGE_SERVER_VERSION, BuddsMcpStdioServer } from './mcp/stdio-server.js'
 import { HttpBuddsMcpTransport, MockBuddsMcpTransport } from './mcp/transport.js'
 import { detectLocalProviders } from './providers/registry.js'
 
-const DEFAULT_MCP_URL = 'https://mcp.budds.app/v1'
+const DEFAULT_MCP_URL = BUDDS_REMOTE_MCP_ENDPOINT_URL
 
 function printHelp(): void {
   console.log(`budds-bridge v${BRIDGE_SERVER_VERSION} — Open Education Harness Local Companion & MCP Proxy
@@ -82,7 +86,8 @@ async function runCli(argv: string[]): Promise<number> {
     let raw: unknown
     try {
       raw = JSON.parse(fs.readFileSync(resolved, 'utf8'))
-    } catch (error) {
+    }
+    catch (error) {
       console.error(`Failed to read/parse JSON at ${resolved}: ${error instanceof Error ? error.message : String(error)}`)
       return 1
     }
@@ -119,7 +124,7 @@ async function runCli(argv: string[]): Promise<number> {
 
     const server = new BuddsMcpStdioServer(transport)
     // Keep stdout strictly clean for JSON-RPC frames; log diagnostics only to stderr
-    console.error(`[budds-bridge] MCP stdio server ready (${BUDDS_HARNESS_MCP_CONTRACT_VERSION}, mode=${transport.mode})`)
+    console.error(`[budds-bridge] MCP stdio server ready (${BUDDS_HARNESS_MCP_CONTRACT_VERSION}, lane=${transport.lane}, mode=${transport.mode})`)
     server.startStdio()
     return 0
   }
