@@ -599,6 +599,135 @@ describe('BuddsMcpStdioServer & MockBuddsMcpTransport (frozen budds.harness-mcp.
     expect(unhandled).toBeNull()
   })
 
+  it('keeps output error listener attached across handle.close() while a write is stalled, swallows delayed EPIPE, and detaches listeners once settled', async () => {
+    let unhandled: unknown = null
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      // Case 1: handle.close() during stalled write -> delayed output.emit('error', EPIPE)
+      const server1 = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+      const stdin1 = new PassThrough()
+      let resolveWrite1!: () => void
+      const write1Started = new Promise<void>((resolve) => {
+        resolveWrite1 = resolve
+      })
+      const stalledStdout1 = new Writable({
+        highWaterMark: 16,
+        write(_chunk, _enc, _cb) {
+          resolveWrite1()
+          // Intentionally stalled without invoking _cb
+        },
+      })
+
+      const handle1 = server1.startStdio(stdin1, stalledStdout1)
+      stdin1.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`)
+      await write1Started
+
+      handle1.close()
+      await handle1.closed
+
+      // Output listeners MUST stay attached while the underlying write is still in flight
+      expect(stalledStdout1.listenerCount('error')).toBe(1)
+      expect(stalledStdout1.listenerCount('close')).toBe(1)
+
+      const epipe1 = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+      expect(() => stalledStdout1.emit('error', epipe1)).not.toThrow()
+      expect(stalledStdout1.listenerCount('error')).toBe(0)
+      expect(stalledStdout1.listenerCount('close')).toBe(0)
+
+      // Case 2: handle.close() during stalled write -> delayed _write callback cb(EPIPE)
+      const server2 = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+      const stdin2 = new PassThrough()
+      let heldCb2: ((error?: Error | null) => void) | null = null
+      let resolveWrite2!: () => void
+      const write2Started = new Promise<void>((resolve) => {
+        resolveWrite2 = resolve
+      })
+      const stalledStdout2 = new Writable({
+        highWaterMark: 16,
+        write(_chunk, _enc, cb) {
+          heldCb2 = cb
+          resolveWrite2()
+        },
+      })
+
+      const handle2 = server2.startStdio(stdin2, stalledStdout2)
+      stdin2.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`)
+      await write2Started
+
+      handle2.close()
+      await handle2.closed
+
+      // Output listeners MUST stay attached until the delayed write callback + error event settle
+      expect(stalledStdout2.listenerCount('error')).toBe(1)
+      expect(stalledStdout2.listenerCount('close')).toBe(1)
+
+      const epipe2 = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+      heldCb2!(epipe2)
+      await new Promise<void>(resolve => setImmediate(resolve))
+
+      expect(stalledStdout2.listenerCount('error')).toBe(0)
+      expect(stalledStdout2.listenerCount('close')).toBe(0)
+    }
+    finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect(unhandled).toBeNull()
+  })
+
+  it('detaches output listeners immediately on handle.close() when no write is in flight', async () => {
+    const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+
+    const handle = server.startStdio(stdin, stdout)
+    expect(stdout.listenerCount('error')).toBe(1)
+    expect(stdout.listenerCount('close')).toBe(1)
+
+    handle.close()
+    expect(stdout.listenerCount('error')).toBe(0)
+    expect(stdout.listenerCount('close')).toBe(0)
+
+    await handle.closed
+  })
+
+  it('detaches output listeners once a stalled write completes normally after handle.close()', async () => {
+    const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+    const stdin = new PassThrough()
+    let heldCb: ((error?: Error | null) => void) | null = null
+    let resolveWrite!: () => void
+    const writeStarted = new Promise<void>((resolve) => {
+      resolveWrite = resolve
+    })
+    const stalledStdout = new Writable({
+      highWaterMark: 16,
+      write(_chunk, _enc, cb) {
+        heldCb = cb
+        resolveWrite()
+      },
+    })
+
+    const handle = server.startStdio(stdin, stalledStdout)
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`)
+    await writeStarted
+
+    handle.close()
+    await handle.closed
+
+    expect(stalledStdout.listenerCount('error')).toBe(1)
+    expect(stalledStdout.listenerCount('close')).toBe(1)
+
+    heldCb!()
+    await new Promise<void>(resolve => setImmediate(resolve))
+
+    expect(stalledStdout.listenerCount('error')).toBe(0)
+    expect(stalledStdout.listenerCount('close')).toBe(0)
+  })
+
   it('allocates distinct monotonic previewRevision per replacement preview and rejects accepting a superseded preview', async () => {
     const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
 

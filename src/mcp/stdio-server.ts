@@ -320,8 +320,12 @@ export class BuddsMcpStdioServer {
     let isClosed = false
     let inputEnded = false
     let outputClosed = false
+    let outputEventTerminated = false
+    let awaitingOutputErrorEvent = false
     let closedResolved = false
     let pendingCount = 0
+    let inFlightOutputWrites = 0
+    let pendingErrorCleanupTimer: ReturnType<typeof setImmediate> | null = null
     let queue: Promise<void> = Promise.resolve()
     let cancelActiveWrite: (() => void) | null = null
 
@@ -355,15 +359,25 @@ export class BuddsMcpStdioServer {
     }
 
     const cleanupOutputListeners = (): void => {
+      if (pendingErrorCleanupTimer) {
+        clearImmediate(pendingErrorCleanupTimer)
+        pendingErrorCleanupTimer = null
+      }
       output.removeListener('error', onOutputError)
       output.removeListener('close', onOutputClose)
+    }
+
+    const maybeCleanupOutputListeners = (): void => {
+      if (!closedResolved) return
+      if (!outputEventTerminated && (inFlightOutputWrites > 0 || awaitingOutputErrorEvent)) return
+      cleanupOutputListeners()
     }
 
     const finalizeClosed = (): void => {
       if (closedResolved) return
       closedResolved = true
       cleanupInputListeners()
-      cleanupOutputListeners()
+      maybeCleanupOutputListeners()
       resolveClosed()
     }
 
@@ -382,7 +396,9 @@ export class BuddsMcpStdioServer {
       cleanupInputListeners()
       input.pause()
       cancelActiveWrite?.()
-      scheduleClose()
+      if (!closedResolved) {
+        scheduleClose()
+      }
     }
 
     const writeResponse = async (response: JsonRpcResponse): Promise<void> => {
@@ -451,20 +467,45 @@ export class BuddsMcpStdioServer {
         output.once('error', onWriteError)
         output.once('close', onWriteClose)
 
+        let writeCallbackSettled = false
+        inFlightOutputWrites += 1
+
         let ok: boolean
         try {
           ok = output.write(line, 'utf8', (err?: Error | null) => {
+            if (!writeCallbackSettled) {
+              writeCallbackSettled = true
+              inFlightOutputWrites = Math.max(0, inFlightOutputWrites - 1)
+            }
             writeDone = true
             if (err) {
+              if (!outputEventTerminated) {
+                awaitingOutputErrorEvent = true
+                if (!pendingErrorCleanupTimer) {
+                  pendingErrorCleanupTimer = setImmediate(() => {
+                    pendingErrorCleanupTimer = null
+                    awaitingOutputErrorEvent = false
+                    maybeCleanupOutputListeners()
+                  })
+                  pendingErrorCleanupTimer.unref?.()
+                }
+              }
               handleOutputTerminated()
               settle(err)
+              maybeCleanupOutputListeners()
               return
             }
             maybeComplete()
+            maybeCleanupOutputListeners()
           })
         }
         catch (err) {
+          if (!writeCallbackSettled) {
+            writeCallbackSettled = true
+            inFlightOutputWrites = Math.max(0, inFlightOutputWrites - 1)
+          }
           settle(err instanceof Error ? err : new Error(String(err)))
+          maybeCleanupOutputListeners()
           return
         }
 
@@ -644,12 +685,24 @@ export class BuddsMcpStdioServer {
       scheduleClose()
     }
 
-    const onOutputError = (): void => {
+    const handleOutputStreamEvent = (): void => {
+      outputEventTerminated = true
+      awaitingOutputErrorEvent = false
+      inFlightOutputWrites = 0
+      if (pendingErrorCleanupTimer) {
+        clearImmediate(pendingErrorCleanupTimer)
+        pendingErrorCleanupTimer = null
+      }
       handleOutputTerminated()
+      maybeCleanupOutputListeners()
+    }
+
+    const onOutputError = (): void => {
+      handleOutputStreamEvent()
     }
 
     const onOutputClose = (): void => {
-      handleOutputTerminated()
+      handleOutputStreamEvent()
     }
 
     output.on('error', onOutputError)
