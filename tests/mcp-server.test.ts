@@ -679,6 +679,53 @@ describe('BuddsMcpStdioServer & MockBuddsMcpTransport (frozen budds.harness-mcp.
     expect(unhandled).toBeNull()
   })
 
+  it('handles delayed EPIPE through asynchronous _destroy after handle.close()', async () => {
+    const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+    const stdin = new PassThrough()
+    let startWrite!: (cb: (error: Error) => void) => void
+    const writeStarted = new Promise<(error: Error) => void>((resolve) => {
+      startWrite = resolve
+    })
+    let finishDestroy!: () => void
+    const stdout = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _enc, cb) {
+        startWrite(cb)
+      },
+      destroy(err, done) {
+        // Hold destruction across the next event loop turn without relying on timer speed.
+        finishDestroy = () => done(err)
+      },
+    })
+    const escaped: unknown[] = []
+    const record = (error: unknown) => { escaped.push(error) }
+    process.on('uncaughtExceptionMonitor', record)
+    process.on('unhandledRejection', record)
+    try {
+      const handle = server.startStdio(stdin, stdout)
+      stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+      const failWrite = await writeStarted
+      handle.close()
+      await handle.closed
+
+      failWrite(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      const pendingListeners = [stdout.listenerCount('error'), stdout.listenerCount('close')]
+      finishDestroy()
+      await new Promise<void>(resolve => setImmediate(resolve))
+
+      expect(escaped).toEqual([])
+      expect(pendingListeners).toEqual([1, 1])
+      expect(stdout.closed).toBe(true)
+      expect(stdout.listenerCount('error')).toBe(0)
+      expect(stdout.listenerCount('close')).toBe(0)
+    }
+    finally {
+      process.off('uncaughtExceptionMonitor', record)
+      process.off('unhandledRejection', record)
+    }
+  })
+
   it('detaches output listeners immediately on handle.close() when no write is in flight', async () => {
     const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
     const stdin = new PassThrough()

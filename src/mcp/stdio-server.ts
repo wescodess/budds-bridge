@@ -481,7 +481,10 @@ export class BuddsMcpStdioServer {
             if (err) {
               if (!outputEventTerminated) {
                 awaitingOutputErrorEvent = true
-                if (!pendingErrorCleanupTimer) {
+                // A Writable can defer 'error' and 'close' until async _destroy completes.
+                // Only fall back to timed cleanup for outputs without a stream lifecycle.
+                const hasStreamLifecycle = 'destroy' in output || 'destroyed' in output || 'closed' in output
+                if (!hasStreamLifecycle && !pendingErrorCleanupTimer) {
                   pendingErrorCleanupTimer = setImmediate(() => {
                     pendingErrorCleanupTimer = null
                     awaitingOutputErrorEvent = false
