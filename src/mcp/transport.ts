@@ -166,6 +166,32 @@ function containsBearerToken(text: string, token: string): boolean {
   return false
 }
 
+function containsBearerTokenInValue(
+  value: unknown,
+  token: string,
+  seen: WeakSet<object> = new WeakSet(),
+): boolean {
+  if (!token || value === null || value === undefined) return false
+  if (typeof value === 'string') {
+    return containsBearerToken(value, token)
+  }
+  if (typeof value !== 'object') return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsBearerTokenInValue(item, token, seen)) return true
+    }
+    return false
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (containsBearerToken(key, token) || containsBearerTokenInValue(entry, token, seen)) {
+      return true
+    }
+  }
+  return false
+}
+
 async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
   const contentLengthHeader = response.headers.get('content-length')
   if (contentLengthHeader !== null) {
@@ -384,17 +410,21 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
       if (!response.ok) {
         const contractError = tryParseStructuredContractError(body)
         if (contractError) {
-          const isolation = validateLearnStandard20OutputIsolation(contractError, { canaries: this.canaries })
-          if (!isolation.ok) {
-            throw new SealedAssessmentLeakError(isolation.violations)
-          }
-          if (containsBearerToken(contractError.message, token)) {
+          if (
+            containsBearerToken(rawBodyText, token)
+            || containsBearerTokenInValue(body, token)
+            || containsBearerTokenInValue(contractError, token)
+          ) {
             throw new BuddsTransportError({
               code: 'invalid_response',
               status: response.status,
               message: `Budds Cloud MCP call "${toolName}" returned an unsafe error response (HTTP ${response.status}).`,
               retryable: false,
             })
+          }
+          const isolation = validateLearnStandard20OutputIsolation(contractError, { canaries: this.canaries })
+          if (!isolation.ok) {
+            throw new SealedAssessmentLeakError(isolation.violations)
           }
           throw new BuddsHarnessContractError(contractError)
         }
@@ -410,6 +440,17 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
         })
       }
 
+      // Fail-closed bearer token non-reflection across raw text and parsed response structure
+      // BEFORE Learn #20 or Zod schema validation so neither output nor validation errors can echo it.
+      if (containsBearerToken(rawBodyText, token) || containsBearerTokenInValue(body, token)) {
+        throw new BuddsTransportError({
+          code: 'invalid_response',
+          status: response.status,
+          message: `Budds Cloud MCP call "${toolName}" returned an unsafe response (HTTP ${response.status}).`,
+          retryable: false,
+        })
+      }
+
       // Learn Standard #20 fail-closed output isolation check
       const isolation = validateLearnStandard20OutputIsolation(body, { canaries: this.canaries })
       if (!isolation.ok) {
@@ -420,6 +461,19 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
       const validatedOutput = validateHarnessMcpToolOutput(toolName, body, { canaries: this.canaries })
       if (!validatedOutput.ok) {
         throw new BuddsHarnessContractError(validatedOutput.error)
+      }
+
+      // Belt-and-suspenders bearer non-reflection check on validated output payload
+      if (
+        containsBearerTokenInValue(validatedOutput.data, token)
+        || containsBearerToken(JSON.stringify(validatedOutput.data), token)
+      ) {
+        throw new BuddsTransportError({
+          code: 'invalid_response',
+          status: response.status,
+          message: `Budds Cloud MCP call "${toolName}" returned an unsafe response (HTTP ${response.status}).`,
+          retryable: false,
+        })
       }
       return validatedOutput.data
     }
@@ -646,7 +700,7 @@ export class MockBuddsMcpTransport implements BuddsMcpTransport {
   private subjects = new Map<string, MockSubjectState>()
   private proposals = new Map<string, PendingSubjectProposal>()
   private idempotencyCache = new Map<string, IdempotencyRecord>()
-  private currentPreviewRevision = 1
+  private currentPreviewRevision = 0
   private activePreview: {
     revision: number
     weekStartLocalDate: string
@@ -766,7 +820,7 @@ export class MockBuddsMcpTransport implements BuddsMcpTransport {
 
     this.proposals = new Map()
     this.idempotencyCache = new Map()
-    this.currentPreviewRevision = 1
+    this.currentPreviewRevision = 0
     this.activePreview = null
     this.sequenceCounter = 1
   }
@@ -1321,6 +1375,7 @@ export class MockBuddsMcpTransport implements BuddsMcpTransport {
               changeKind: 'preserved_retention',
             },
           ]
+          this.currentPreviewRevision += 1
           this.activePreview = {
             revision: this.currentPreviewRevision,
             weekStartLocalDate,
@@ -1362,7 +1417,6 @@ export class MockBuddsMcpTransport implements BuddsMcpTransport {
         }
 
         const acceptedPreview = this.activePreview
-        this.currentPreviewRevision += 1
         this.activePreview = null
 
         const output: BuddsHarnessMcpToolOutputMap['budds_reflow_week'] = {

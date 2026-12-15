@@ -1,4 +1,4 @@
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import {
   BUDDS_HARNESS_MCP_CONTRACT_VERSION,
@@ -461,6 +461,232 @@ describe('BuddsMcpStdioServer & MockBuddsMcpTransport (frozen budds.harness-mcp.
     expect(parsed3.id).toBe(3)
     expect(parsed3.result?.isError).toBe(false)
   })
+
+  it('honors writable backpressure on stalled output streams, pauses input, and flushes all 100+ frames before closed resolves', async () => {
+    const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+    const stdin = new PassThrough()
+    const receivedChunks: string[] = []
+    const heldCallbacks: Array<() => void> = []
+    let releaseMode = false
+
+    const slowStdout = new Writable({
+      highWaterMark: 16,
+      write(chunk, _encoding, callback) {
+        receivedChunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
+        if (releaseMode) {
+          setImmediate(callback)
+        }
+        else {
+          heldCallbacks.push(() => callback())
+        }
+      },
+    })
+
+    const handle = server.startStdio(stdin, slowStdout)
+    expect(slowStdout.listenerCount('error')).toBeGreaterThan(0)
+    expect(slowStdout.listenerCount('close')).toBeGreaterThan(0)
+
+    let closedSettled = false
+    void handle.closed.then(() => {
+      closedSettled = true
+    })
+
+    const totalFrames = 105
+    // Write first frame to engage backpressure before ending stdin
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`)
+    await new Promise<void>(resolve => setTimeout(resolve, 20))
+
+    expect(heldCallbacks.length).toBe(1)
+    expect(slowStdout.writableNeedDrain).toBe(true)
+    expect(stdin.isPaused()).toBe(true)
+    expect(closedSettled).toBe(false)
+
+    // Queue remaining 104 frames and end stdin while output is still stalled
+    let bulkPayload = ''
+    for (let id = 2; id <= totalFrames; id++) {
+      bulkPayload += `${JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' })}\n`
+    }
+    stdin.write(bulkPayload)
+    stdin.end()
+
+    await new Promise<void>(resolve => setTimeout(resolve, 30))
+    // `closed` MUST NOT resolve while bytes remain unflushed and writableNeedDrain is true
+    expect(closedSettled).toBe(false)
+    expect(slowStdout.writableNeedDrain).toBe(true)
+
+    // Release backpressure and let all 105 frames drain
+    releaseMode = true
+    while (heldCallbacks.length > 0) {
+      const cb = heldCallbacks.shift()!
+      cb()
+    }
+
+    await handle.closed
+    expect(closedSettled).toBe(true)
+    expect(slowStdout.writableNeedDrain).toBe(false)
+    expect(slowStdout.writableLength).toBe(0)
+    expect(slowStdout.listenerCount('error')).toBe(0)
+    expect(slowStdout.listenerCount('close')).toBe(0)
+
+    const lines = receivedChunks.join('').trim().split('\n')
+    expect(lines).toHaveLength(totalFrames)
+    for (let i = 0; i < totalFrames; i++) {
+      const parsed = JSON.parse(lines[i]!) as { id: number, result?: Record<string, unknown> }
+      expect(parsed.id).toBe(i + 1)
+      expect(parsed.result).toEqual({})
+    }
+    handle.close()
+  })
+
+  it('handles asynchronous output error events (EPIPE) cleanly without crashing or leaking listeners', async () => {
+    let unhandled: unknown = null
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      // Case 1: Asynchronous output.emit('error', EPIPE) while backpressured
+      const server1 = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+      const stdin1 = new PassThrough()
+      let writes1 = 0
+      const stalledStdout = new Writable({
+        highWaterMark: 16,
+        write(_chunk, _enc, _cb) {
+          writes1 += 1
+          // Intentionally stall without calling cb
+        },
+      })
+      const handle1 = server1.startStdio(stdin1, stalledStdout)
+      stdin1.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`)
+      stdin1.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`)
+      await new Promise<void>(resolve => setTimeout(resolve, 20))
+      expect(writes1).toBe(1)
+
+      const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+      expect(() => stalledStdout.emit('error', epipe)).not.toThrow()
+      await handle1.closed
+      // No further writes after output error and all output listeners detached
+      expect(writes1).toBe(1)
+      expect(stalledStdout.listenerCount('error')).toBe(0)
+      expect(stalledStdout.listenerCount('close')).toBe(0)
+
+      // Case 2: Asynchronous _write callback failing with EPIPE
+      const server2 = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+      const stdin2 = new PassThrough()
+      let writes2 = 0
+      const failingStdout = new Writable({
+        highWaterMark: 16,
+        write(_chunk, _enc, cb) {
+          writes2 += 1
+          setTimeout(() => cb(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })), 10)
+        },
+      })
+      const handle2 = server2.startStdio(stdin2, failingStdout)
+      stdin2.write(`${JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping' })}\n`)
+      stdin2.write(`${JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' })}\n`)
+      stdin2.end()
+
+      await handle2.closed
+      expect(writes2).toBe(1)
+      expect(failingStdout.listenerCount('error')).toBe(0)
+      expect(failingStdout.listenerCount('close')).toBe(0)
+    }
+    finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect(unhandled).toBeNull()
+  })
+
+  it('allocates distinct monotonic previewRevision per replacement preview and rejects accepting a superseded preview', async () => {
+    const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+
+    const previewA = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 301,
+      method: 'tools/call',
+      params: {
+        name: 'budds_reflow_week',
+        arguments: { mode: 'preview', weekStartLocalDate: '2026-12-14' },
+      },
+    })
+    const previewAData = (previewA?.result as { structuredContent: { previewRevision: number, weekStartLocalDate: string } }).structuredContent
+    expect(previewAData.previewRevision).toBe(1)
+    expect(previewAData.weekStartLocalDate).toBe('2026-12-14')
+
+    const previewB = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 302,
+      method: 'tools/call',
+      params: {
+        name: 'budds_reflow_week',
+        arguments: { mode: 'preview', weekStartLocalDate: '2026-12-21' },
+      },
+    })
+    const previewBData = (previewB?.result as { structuredContent: { previewRevision: number, weekStartLocalDate: string } }).structuredContent
+    expect(previewBData.previewRevision).toBe(2)
+    expect(previewBData.previewRevision).toBeGreaterThan(previewAData.previewRevision)
+    expect(previewBData.weekStartLocalDate).toBe('2026-12-21')
+
+    // Trying to accept superseded Preview A (even omitting weekStartLocalDate) must fail closed
+    const staleAcceptOmittedWeek = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 303,
+      method: 'tools/call',
+      params: {
+        name: 'budds_reflow_week',
+        arguments: {
+          mode: 'accept',
+          idempotencyKey: 'idem_00009001',
+          previewRevision: previewAData.previewRevision,
+        },
+      },
+    })
+    const staleResult1 = staleAcceptOmittedWeek?.result as { isError: boolean, structuredContent: { error: { code: string } } }
+    expect(staleResult1.isError).toBe(true)
+    expect(staleResult1.structuredContent.error.code).toBe('preview_revision_mismatch')
+
+    // Trying to accept superseded Preview A with its original week must also fail closed
+    const staleAcceptWithWeek = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 304,
+      method: 'tools/call',
+      params: {
+        name: 'budds_reflow_week',
+        arguments: {
+          mode: 'accept',
+          idempotencyKey: 'idem_00009002',
+          previewRevision: previewAData.previewRevision,
+          weekStartLocalDate: '2026-12-14',
+        },
+      },
+    })
+    const staleResult2 = staleAcceptWithWeek?.result as { isError: boolean, structuredContent: { error: { code: string } } }
+    expect(staleResult2.isError).toBe(true)
+    expect(staleResult2.structuredContent.error.code).toBe('preview_revision_mismatch')
+
+    // Accepting the latest Preview B succeeds cleanly
+    const validAccept = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 305,
+      method: 'tools/call',
+      params: {
+        name: 'budds_reflow_week',
+        arguments: {
+          mode: 'accept',
+          idempotencyKey: 'idem_00009003',
+          previewRevision: previewBData.previewRevision,
+          weekStartLocalDate: '2026-12-21',
+        },
+      },
+    })
+    const validResult = validAccept?.result as { isError: boolean, structuredContent: { committed: boolean, acceptedPreviewRevision: number, weekStartLocalDate: string } }
+    expect(validResult.isError).toBe(false)
+    expect(validResult.structuredContent.committed).toBe(true)
+    expect(validResult.structuredContent.acceptedPreviewRevision).toBe(previewBData.previewRevision)
+    expect(validResult.structuredContent.weekStartLocalDate).toBe('2026-12-21')
+  })
 })
 
 describe('HttpBuddsMcpTransport security hygiene, error mapping & fail-closed guards', () => {
@@ -719,6 +945,106 @@ describe('HttpBuddsMcpTransport security hygiene, error mapping & fail-closed gu
     const errContent = (resTokenReflect?.result as { isError: boolean, structuredContent: { error: { code: string } } })
     expect(errContent.isError).toBe(true)
     expect(errContent.structuredContent.error.code).toBe('invalid_response')
+  })
+
+  it('blocks reflected bearer tokens (exact, NFKC/case-normalized, unicode-escaped, and schema-error keys) on 200 OK HTTP responses', async () => {
+    const bearerToken = 'budds_tok_SecretAlpha99'
+    const nfkcUpperToken = 'ＢＵＤＤＳ_ＴＯＫ_ＳＥＣＲＥＴＡＬＰＨＡ９９'
+    const unicodeEscapedToken = Array.from(bearerToken)
+      .map(ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+      .join('')
+
+    const makeValidContextPayload = (knowledgeSummary: string) => ({
+      contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+      lane: 'budds_bridge',
+      studySessionId: MOCK_FIXTURE_IDS.guidedSessionId,
+      learningVoidId: MOCK_FIXTURE_IDS.learningVoidId,
+      sessionRevision: 1,
+      assessmentRevision: 1,
+      objectiveId: MOCK_FIXTURE_IDS.objectiveId,
+      objectiveCapability: 'Trace recursive call stacks.',
+      currentPhase: 'guided_practice',
+      assessmentMode: 'guided_or_practice',
+      sealedDeepLinkUrl: null,
+      externalHintDeliveryAllowed: true,
+      permittedExcerpts: [],
+      priorDraft: null,
+      learnerBrief: {
+        knowledgeSummary,
+        supportSummary: 'Support.',
+        explicitPreferences: [],
+      },
+    })
+
+    const cases: Array<{ name: string, rawBody: string }> = [
+      {
+        name: 'exact token in 200 OK body',
+        rawBody: JSON.stringify(makeValidContextPayload(`Echoed credential: ${bearerToken}`)),
+      },
+      {
+        name: 'NFKC + case-normalized token in 200 OK body',
+        rawBody: JSON.stringify(makeValidContextPayload(`Normalized credential: ${nfkcUpperToken}`)),
+      },
+      {
+        name: 'JSON unicode-escaped token in 200 OK body',
+        rawBody: JSON.stringify(makeValidContextPayload('__PLACEHOLDER__')).replace('__PLACEHOLDER__', unicodeEscapedToken),
+      },
+      {
+        name: 'token inside unrecognized strict-schema key on 200 OK body',
+        rawBody: JSON.stringify({
+          ...makeValidContextPayload('Safe summary.'),
+          [bearerToken]: 'unexpected',
+        }),
+      },
+    ]
+
+    for (const tc of cases) {
+      const transport = new HttpBuddsMcpTransport({
+        endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+        accessToken: bearerToken,
+        fetchImpl: async () => new Response(tc.rawBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      })
+
+      let caught: unknown
+      try {
+        await transport.callTool('budds_get_session_context', {
+          studySessionId: MOCK_FIXTURE_IDS.guidedSessionId,
+        })
+      }
+      catch (err) {
+        caught = err
+      }
+      expect(caught, tc.name).toBeInstanceOf(BuddsTransportError)
+      expect(caught, tc.name).toMatchObject({
+        code: 'invalid_response',
+        status: 200,
+        retryable: false,
+      })
+      const msg = (caught as Error).message
+      expect(msg, tc.name).not.toContain(bearerToken)
+      expect(msg.normalize('NFKC').toLowerCase(), tc.name).not.toContain(bearerToken.normalize('NFKC').toLowerCase())
+
+      // Also verify fail-closed through BuddsMcpStdioServer
+      const server = new BuddsMcpStdioServer(transport)
+      const stdioRes = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 210,
+        method: 'tools/call',
+        params: {
+          name: 'budds_get_session_context',
+          arguments: { studySessionId: MOCK_FIXTURE_IDS.guidedSessionId },
+        },
+      })
+      const serialized = JSON.stringify(stdioRes)
+      expect(serialized, tc.name).not.toContain(bearerToken)
+      expect(serialized.normalize('NFKC').toLowerCase(), tc.name).not.toContain(bearerToken.normalize('NFKC').toLowerCase())
+      const result = stdioRes?.result as { isError: boolean, structuredContent: { error: { code: string } } }
+      expect(result.isError, tc.name).toBe(true)
+      expect(result.structuredContent.error.code, tc.name).toBe('invalid_response')
+    }
   })
 
   it('short-circuits Learn Standard #12 caller identity injection BEFORE making any HTTP call', async () => {

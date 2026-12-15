@@ -319,16 +319,161 @@ export class BuddsMcpStdioServer {
     let discardingOversized = false
     let isClosed = false
     let inputEnded = false
+    let outputClosed = false
+    let closedResolved = false
     let pendingCount = 0
     let queue: Promise<void> = Promise.resolve()
+    let cancelActiveWrite: (() => void) | null = null
 
     let resolveClosed!: () => void
     const closed = new Promise<void>((resolve) => {
       resolveClosed = resolve
     })
 
-    const writeResponse = (response: JsonRpcResponse): void => {
-      output.write(`${JSON.stringify(response)}\n`)
+    const isOutputUnavailable = (): boolean => {
+      if (outputClosed) return true
+      const writable = output as NodeJS.WritableStream & {
+        destroyed?: boolean
+        writableEnded?: boolean
+        writableFinished?: boolean
+        errored?: Error | null
+      }
+      return Boolean(
+        !output.writable
+        || writable.destroyed
+        || writable.writableEnded
+        || writable.writableFinished
+        || writable.errored,
+      )
+    }
+
+    const cleanupInputListeners = (): void => {
+      input.removeListener('data', onData)
+      input.removeListener('end', onEnd)
+      input.removeListener('error', onError)
+      input.removeListener('close', onClose)
+    }
+
+    const cleanupOutputListeners = (): void => {
+      output.removeListener('error', onOutputError)
+      output.removeListener('close', onOutputClose)
+    }
+
+    const finalizeClosed = (): void => {
+      if (closedResolved) return
+      closedResolved = true
+      cleanupInputListeners()
+      cleanupOutputListeners()
+      resolveClosed()
+    }
+
+    const scheduleClose = (): void => {
+      void queue.finally(() => {
+        finalizeClosed()
+      })
+    }
+
+    const handleOutputTerminated = (): void => {
+      outputClosed = true
+      isClosed = true
+      chunks = []
+      bufferedBytes = 0
+      discardingOversized = false
+      cleanupInputListeners()
+      input.pause()
+      cancelActiveWrite?.()
+      scheduleClose()
+    }
+
+    const writeResponse = async (response: JsonRpcResponse): Promise<void> => {
+      if (isClosed || isOutputUnavailable()) {
+        if (!isClosed) {
+          handleOutputTerminated()
+        }
+        return
+      }
+
+      const line = `${JSON.stringify(response)}\n`
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false
+        let writeReturned = false
+        let writeDone = false
+        let needsDrain = false
+        let drained = false
+
+        const cleanup = (): void => {
+          output.removeListener('drain', onDrain)
+          output.removeListener('error', onWriteError)
+          output.removeListener('close', onWriteClose)
+          if (cancelActiveWrite === cancel) {
+            cancelActiveWrite = null
+          }
+        }
+
+        const settle = (err?: Error | null): void => {
+          if (settled) return
+          settled = true
+          cleanup()
+          if (err) {
+            reject(err)
+          }
+          else {
+            resolve()
+          }
+        }
+
+        const maybeComplete = (): void => {
+          if (writeReturned && writeDone && (!needsDrain || drained)) {
+            settle()
+          }
+        }
+
+        const onDrain = (): void => {
+          drained = true
+          maybeComplete()
+        }
+
+        const onWriteError = (): void => {
+          settle()
+        }
+
+        const onWriteClose = (): void => {
+          settle()
+        }
+
+        const cancel = (): void => {
+          settle()
+        }
+
+        cancelActiveWrite = cancel
+        output.once('drain', onDrain)
+        output.once('error', onWriteError)
+        output.once('close', onWriteClose)
+
+        let ok: boolean
+        try {
+          ok = output.write(line, 'utf8', (err?: Error | null) => {
+            writeDone = true
+            if (err) {
+              handleOutputTerminated()
+              settle(err)
+              return
+            }
+            maybeComplete()
+          })
+        }
+        catch (err) {
+          settle(err instanceof Error ? err : new Error(String(err)))
+          return
+        }
+
+        writeReturned = true
+        if (!ok) {
+          needsDrain = true
+        }
+        maybeComplete()
+      })
     }
 
     const enqueue = (task: () => Promise<void>): void => {
@@ -338,7 +483,7 @@ export class BuddsMcpStdioServer {
       }
       queue = queue
         .then(async () => {
-          if (isClosed) return
+          if (isClosed || outputClosed) return
           await task()
         })
         .catch(() => {
@@ -347,7 +492,7 @@ export class BuddsMcpStdioServer {
         })
         .finally(() => {
           pendingCount -= 1
-          if (pendingCount === 0 && !isClosed && !inputEnded) {
+          if (pendingCount === 0 && !isClosed && !inputEnded && !outputClosed) {
             input.resume()
           }
         })
@@ -355,7 +500,7 @@ export class BuddsMcpStdioServer {
 
     const enqueueOversizedError = (): void => {
       enqueue(async () => {
-        writeResponse({
+        await writeResponse({
           jsonrpc: '2.0',
           id: null,
           error: {
@@ -375,7 +520,7 @@ export class BuddsMcpStdioServer {
           parsed = JSON.parse(trimmed)
         }
         catch {
-          writeResponse({
+          await writeResponse({
             jsonrpc: '2.0',
             id: null,
             error: { code: -32700, message: 'Parse error: expected newline-delimited JSON-RPC 2.0 message' },
@@ -398,13 +543,13 @@ export class BuddsMcpStdioServer {
           }
         }
         if (response !== null) {
-          writeResponse(response)
+          await writeResponse(response)
         }
       })
     }
 
     const onData = (rawChunk: Buffer | string): void => {
-      if (isClosed) return
+      if (isClosed || outputClosed) return
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk), 'utf8')
       let offset = 0
 
@@ -461,17 +606,10 @@ export class BuddsMcpStdioServer {
       }
     }
 
-    const cleanupListeners = (): void => {
-      input.removeListener('data', onData)
-      input.removeListener('end', onEnd)
-      input.removeListener('error', onError)
-      input.removeListener('close', onClose)
-    }
-
     const onEnd = (): void => {
       if (inputEnded) return
       inputEnded = true
-      if (!isClosed && !discardingOversized && bufferedBytes > 0) {
+      if (!isClosed && !outputClosed && !discardingOversized && bufferedBytes > 0) {
         const line = Buffer.concat(chunks, bufferedBytes).toString('utf8')
         chunks = []
         bufferedBytes = 0
@@ -482,10 +620,8 @@ export class BuddsMcpStdioServer {
         bufferedBytes = 0
         discardingOversized = false
       }
-      cleanupListeners()
-      void queue.finally(() => {
-        resolveClosed()
-      })
+      cleanupInputListeners()
+      scheduleClose()
     }
 
     const onError = (): void => {
@@ -494,10 +630,8 @@ export class BuddsMcpStdioServer {
       chunks = []
       bufferedBytes = 0
       discardingOversized = false
-      cleanupListeners()
-      void queue.finally(() => {
-        resolveClosed()
-      })
+      cleanupInputListeners()
+      scheduleClose()
     }
 
     const onClose = (): void => {
@@ -506,12 +640,20 @@ export class BuddsMcpStdioServer {
       chunks = []
       bufferedBytes = 0
       discardingOversized = false
-      cleanupListeners()
-      void queue.finally(() => {
-        resolveClosed()
-      })
+      cleanupInputListeners()
+      scheduleClose()
     }
 
+    const onOutputError = (): void => {
+      handleOutputTerminated()
+    }
+
+    const onOutputClose = (): void => {
+      handleOutputTerminated()
+    }
+
+    output.on('error', onOutputError)
+    output.on('close', onOutputClose)
     input.on('data', onData)
     input.on('end', onEnd)
     input.on('error', onError)
@@ -525,10 +667,15 @@ export class BuddsMcpStdioServer {
         chunks = []
         bufferedBytes = 0
         discardingOversized = false
-        cleanupListeners()
-        void queue.finally(() => {
-          resolveClosed()
-        })
+        cleanupInputListeners()
+        input.pause()
+        cancelActiveWrite?.()
+        if (pendingCount === 0) {
+          finalizeClosed()
+        }
+        else {
+          scheduleClose()
+        }
       },
       closed,
     }
