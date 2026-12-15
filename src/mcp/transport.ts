@@ -73,6 +73,8 @@ export class BuddsTransportError extends Error {
   }
 }
 
+export const DEFAULT_MAX_HTTP_RESPONSE_BYTES = 1024 * 1024
+
 export interface HttpTransportOptions {
   /** Remote MCP base URL (defaults to `https://mcp.budds.app/v1`). */
   endpointUrl?: string
@@ -83,6 +85,8 @@ export interface HttpTransportOptions {
   /** Lane identifier reported to Budds Cloud (defaults to `budds_bridge`). */
   lane?: BuddsHarnessLane
   timeoutMs?: number
+  /** Maximum allowed HTTP response body size in bytes before JSON parsing (default: 1 MiB). */
+  maxResponseBytes?: number
   fetchImpl?: typeof fetch
   /** Optional Learn Standard #20 canary strings to enforce fail-closed on upstream responses. */
   canaries?: readonly string[]
@@ -111,7 +115,7 @@ export function validateBuddsMcpEndpointUrl(rawUrl: string): string {
   if (parsed.username !== '' || parsed.password !== '') {
     throw new Error('BUDDS_MCP_URL must not contain embedded credentials')
   }
-  if (parsed.search !== '' || parsed.hash !== '') {
+  if (trimmed.includes('?') || trimmed.includes('#') || parsed.search !== '' || parsed.hash !== '') {
     throw new Error('BUDDS_MCP_URL must not contain query parameters or fragments')
   }
   const isHttps = parsed.protocol === 'https:'
@@ -119,7 +123,102 @@ export function validateBuddsMcpEndpointUrl(rawUrl: string): string {
   if (!isHttps && !isLoopbackHttp) {
     throw new Error('BUDDS_MCP_URL must use https:// (or loopback http://127.0.0.1 / http://localhost for local development)')
   }
-  return trimmed.replace(/\/+$/u, '')
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/u, '')}`
+}
+
+/**
+ * Sanitizes a raw `BUDDS_MCP_URL` for CLI status/diagnostic display so embedded
+ * credentials, query parameters, fragments, or unsafe characters are never printed.
+ */
+export function sanitizeBuddsMcpEndpointForDisplay(rawUrl: string): string {
+  try {
+    return validateBuddsMcpEndpointUrl(rawUrl)
+  }
+  catch {
+    const trimmed = rawUrl.trim()
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        const sanitizedPath = parsed.pathname.replace(/\/+$/u, '')
+        if (
+          sanitizedPath.length <= 256
+          && isSafeHarnessText(parsed.origin)
+          && isSafeHarnessText(sanitizedPath)
+        ) {
+          return `${parsed.origin}${sanitizedPath} (invalid BUDDS_MCP_URL)`
+        }
+      }
+    }
+    catch {
+      // Unparseable URL — fall through to opaque placeholder
+    }
+    return '<invalid BUDDS_MCP_URL>'
+  }
+}
+
+function containsBearerToken(text: string, token: string): boolean {
+  if (!token) return false
+  if (text.includes(token)) return true
+  const normalizedToken = token.normalize('NFKC').toLowerCase()
+  if (normalizedToken.length >= 4 && text.normalize('NFKC').toLowerCase().includes(normalizedToken)) {
+    return true
+  }
+  return false
+}
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const contentLengthHeader = response.headers.get('content-length')
+  if (contentLengthHeader !== null) {
+    const declaredLength = Number(contentLengthHeader.trim())
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new BuddsTransportError({
+        code: 'invalid_response',
+        status: response.status,
+        message: `Budds Cloud MCP response exceeded maximum allowed size of ${maxBytes} bytes.`,
+        retryable: false,
+      })
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new BuddsTransportError({
+            code: 'invalid_response',
+            status: response.status,
+            message: `Budds Cloud MCP response exceeded maximum allowed size of ${maxBytes} bytes.`,
+            retryable: false,
+          })
+        }
+        chunks.push(value)
+      }
+    }
+    finally {
+      reader.releaseLock()
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8')
+  }
+
+  const text = await response.text()
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new BuddsTransportError({
+      code: 'invalid_response',
+      status: response.status,
+      message: `Budds Cloud MCP response exceeded maximum allowed size of ${maxBytes} bytes.`,
+      retryable: false,
+    })
+  }
+  return text
 }
 
 function tryParseStructuredContractError(body: unknown) {
@@ -166,6 +265,7 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
   private readonly endpointUrl: string
   private readonly resolveAccessToken: () => Promise<string> | string
   private readonly timeoutMs: number
+  private readonly maxResponseBytes: number
   private readonly fetchImpl: typeof fetch
   private readonly canaries?: readonly string[]
 
@@ -175,14 +275,21 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
       this.resolveAccessToken = options.getAccessToken
     }
     else if (typeof options.accessToken === 'string' && options.accessToken.trim().length > 0) {
-      const token = options.accessToken.trim()
-      this.resolveAccessToken = () => token
+      const rawToken = options.accessToken
+      this.resolveAccessToken = () => rawToken
     }
     else {
       throw new Error('BUDDS_ACCESS_TOKEN (or getAccessToken provider) is required for HTTP transport')
     }
+    if (
+      options.maxResponseBytes !== undefined
+      && (!Number.isInteger(options.maxResponseBytes) || options.maxResponseBytes <= 0)
+    ) {
+      throw new RangeError('maxResponseBytes must be a positive integer')
+    }
     this.lane = options.lane ?? 'budds_bridge'
     this.timeoutMs = options.timeoutMs ?? 30_000
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_HTTP_RESPONSE_BYTES
     this.fetchImpl = options.fetchImpl ?? fetch
     this.canaries = options.canaries
   }
@@ -202,7 +309,27 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
       throw new BuddsHarnessContractError(validatedInput.error)
     }
 
-    const token = (await this.resolveAccessToken()).trim()
+    let rawToken: unknown
+    try {
+      rawToken = await this.resolveAccessToken()
+    }
+    catch {
+      throw new BuddsTransportError({
+        code: 'unauthorized',
+        status: 401,
+        message: 'Failed to resolve Budds OAuth access token; re-authenticate with Budds Cloud.',
+        retryable: false,
+      })
+    }
+    if (typeof rawToken !== 'string' || /[\r\n]/u.test(rawToken)) {
+      throw new BuddsTransportError({
+        code: 'unauthorized',
+        status: 401,
+        message: 'Budds OAuth access token is invalid; re-authenticate with Budds Cloud.',
+        retryable: false,
+      })
+    }
+    const token = rawToken.trim()
     if (!token) {
       throw new BuddsTransportError({
         code: 'unauthorized',
@@ -221,6 +348,7 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
     try {
       const response = await this.fetchImpl(`${this.endpointUrl}/tools/${encodeURIComponent(toolName)}`, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
@@ -232,17 +360,42 @@ export class HttpBuddsMcpTransport implements BuddsMcpTransport {
         signal: controller.signal,
       })
 
-      let body: unknown = null
-      try {
-        body = await response.json()
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel?.().catch(() => {})
+        throw new BuddsTransportError({
+          code: 'upstream_error',
+          status: response.status,
+          message: `Budds Cloud MCP call "${toolName}" received disallowed HTTP ${response.status} redirect.`,
+          retryable: false,
+        })
       }
-      catch {
-        body = null
+
+      const rawBodyText = await readBoundedResponseText(response, this.maxResponseBytes)
+      let body: unknown = null
+      if (rawBodyText.trim().length > 0) {
+        try {
+          body = JSON.parse(rawBodyText)
+        }
+        catch {
+          body = null
+        }
       }
 
       if (!response.ok) {
         const contractError = tryParseStructuredContractError(body)
         if (contractError) {
+          const isolation = validateLearnStandard20OutputIsolation(contractError, { canaries: this.canaries })
+          if (!isolation.ok) {
+            throw new SealedAssessmentLeakError(isolation.violations)
+          }
+          if (containsBearerToken(contractError.message, token)) {
+            throw new BuddsTransportError({
+              code: 'invalid_response',
+              status: response.status,
+              message: `Budds Cloud MCP call "${toolName}" returned an unsafe error response (HTTP ${response.status}).`,
+              retryable: false,
+            })
+          }
           throw new BuddsHarnessContractError(contractError)
         }
         throw this.mapHttpError(toolName, response.status, body, response.headers)

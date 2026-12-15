@@ -1,4 +1,3 @@
-import readline from 'node:readline'
 import {
   BUDDS_HARNESS_MCP_CONTRACT_VERSION,
   BUDDS_MCP_TOOLS,
@@ -19,6 +18,7 @@ import {
 export const MCP_PROTOCOL_VERSION = '2024-11-05'
 export const BRIDGE_SERVER_NAME = 'budds-bridge'
 export const BRIDGE_SERVER_VERSION = '0.1.0'
+export const DEFAULT_MAX_STDIO_MESSAGE_BYTES = 512 * 1024
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0'
@@ -41,15 +41,30 @@ export interface JsonRpcResponse {
 export interface BuddsMcpStdioServerOptions {
   /** Optional Learn Standard #20 secret canaries enforced fail-closed at the stdio boundary. */
   canaries?: readonly string[]
+  /** Maximum allowed byte size for a single newline-delimited JSON-RPC frame (default: 512 KiB). */
+  maxMessageBytes?: number
+}
+
+export interface BuddsMcpStdioHandle {
+  close(): void
+  readonly closed: Promise<void>
 }
 
 export class BuddsMcpStdioServer {
   private readonly transport: BuddsMcpTransport
   private readonly canaries?: readonly string[]
+  private readonly maxMessageBytes: number
 
   constructor(transport: BuddsMcpTransport, options: BuddsMcpStdioServerOptions = {}) {
+    if (
+      options.maxMessageBytes !== undefined
+      && (!Number.isInteger(options.maxMessageBytes) || options.maxMessageBytes <= 0)
+    ) {
+      throw new RangeError('maxMessageBytes must be a positive integer')
+    }
     this.transport = transport
     this.canaries = options.canaries
+    this.maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_STDIO_MESSAGE_BYTES
   }
 
   async handleMessage(
@@ -118,8 +133,15 @@ export class BuddsMcpStdioServer {
 
         case 'tools/call': {
           const params = req.params ?? {}
+          if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Invalid params: expected JSON object' },
+            }
+          }
           const toolName = params.name
-          const rawArgs = params.arguments ?? {}
+          const rawArgs = params.arguments === undefined ? {} : params.arguments
 
           if (typeof toolName !== 'string' || !BUDDS_MCP_TOOL_MAP.has(toolName as BuddsHarnessMcpToolName)) {
             return {
@@ -203,22 +225,13 @@ export class BuddsMcpStdioServer {
     }
     catch (error) {
       if (error instanceof SealedAssessmentLeakError) {
-        return {
-          jsonrpc: '2.0',
-          id,
-          error: {
-            code: -32001,
-            message: error.message,
-            data: {
-              standard: 'Learn Standard #20',
-              code: error.code,
-              leakedPaths: error.leakedPaths,
-              retryable: false,
-            },
-          },
-        }
+        return this.formatSealedAssessmentLeakError(id, error)
       }
       if (error instanceof BuddsHarnessContractError) {
+        const isolation = validateLearnStandard20OutputIsolation(error.contractError, { canaries: this.canaries })
+        if (!isolation.ok) {
+          return this.formatSealedAssessmentLeakError(id, new SealedAssessmentLeakError(isolation.violations))
+        }
         if (error.code === 'forbidden_identity_field') {
           return {
             jsonrpc: '2.0',
@@ -245,12 +258,34 @@ export class BuddsMcpStdioServer {
           ...(error.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
         })
       }
-      const messageText = error instanceof Error ? error.message : String(error)
-      return this.formatToolError(id, {
-        code: 'upstream_error',
-        message: messageText,
-        retryable: false,
-      })
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message: 'Internal server error',
+        },
+      }
+    }
+  }
+
+  private formatSealedAssessmentLeakError(
+    id: string | number | null,
+    error: SealedAssessmentLeakError,
+  ): JsonRpcResponse {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32001,
+        message: error.message,
+        data: {
+          standard: 'Learn Standard #20',
+          code: error.code,
+          leakedPaths: error.leakedPaths,
+          retryable: false,
+        },
+      },
     }
   }
 
@@ -278,12 +313,61 @@ export class BuddsMcpStdioServer {
   startStdio(
     input: NodeJS.ReadableStream = process.stdin,
     output: NodeJS.WritableStream = process.stdout,
-  ): readline.Interface {
-    const rl = readline.createInterface({ input, crlfDelay: Infinity })
+  ): BuddsMcpStdioHandle {
+    let chunks: Buffer[] = []
+    let bufferedBytes = 0
+    let discardingOversized = false
+    let isClosed = false
+    let inputEnded = false
+    let pendingCount = 0
     let queue: Promise<void> = Promise.resolve()
 
-    rl.on('line', (line) => {
-      queue = queue.then(async () => {
+    let resolveClosed!: () => void
+    const closed = new Promise<void>((resolve) => {
+      resolveClosed = resolve
+    })
+
+    const writeResponse = (response: JsonRpcResponse): void => {
+      output.write(`${JSON.stringify(response)}\n`)
+    }
+
+    const enqueue = (task: () => Promise<void>): void => {
+      pendingCount += 1
+      if (!isClosed && !inputEnded) {
+        input.pause()
+      }
+      queue = queue
+        .then(async () => {
+          if (isClosed) return
+          await task()
+        })
+        .catch(() => {
+          // Guard the serialized promise chain so a transient write or handler fault
+          // never triggers an unhandledRejection or poisons subsequent frames.
+        })
+        .finally(() => {
+          pendingCount -= 1
+          if (pendingCount === 0 && !isClosed && !inputEnded) {
+            input.resume()
+          }
+        })
+    }
+
+    const enqueueOversizedError = (): void => {
+      enqueue(async () => {
+        writeResponse({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message: `Invalid Request: JSON-RPC message exceeded maximum size of ${this.maxMessageBytes} bytes`,
+          },
+        })
+      })
+    }
+
+    const enqueueLine = (line: string): void => {
+      enqueue(async () => {
         const trimmed = line.trim()
         if (!trimmed) return
         let parsed: unknown
@@ -291,21 +375,162 @@ export class BuddsMcpStdioServer {
           parsed = JSON.parse(trimmed)
         }
         catch {
-          const parseErr: JsonRpcResponse = {
+          writeResponse({
             jsonrpc: '2.0',
             id: null,
             error: { code: -32700, message: 'Parse error: expected newline-delimited JSON-RPC 2.0 message' },
-          }
-          output.write(`${JSON.stringify(parseErr)}\n`)
+          })
           return
         }
-        const response = await this.handleMessage(parsed)
+        let response: JsonRpcResponse | null
+        try {
+          response = await this.handleMessage(parsed)
+        }
+        catch {
+          const rawId = (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'id' in parsed)
+            ? (parsed as { id?: unknown }).id
+            : null
+          const safeId = typeof rawId === 'string' || typeof rawId === 'number' ? rawId : null
+          response = {
+            jsonrpc: '2.0',
+            id: safeId,
+            error: { code: -32603, message: 'Internal server error' },
+          }
+        }
         if (response !== null) {
-          output.write(`${JSON.stringify(response)}\n`)
+          writeResponse(response)
         }
       })
-    })
+    }
 
-    return rl
+    const onData = (rawChunk: Buffer | string): void => {
+      if (isClosed) return
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk), 'utf8')
+      let offset = 0
+
+      while (offset < buf.length) {
+        const nlIdx = buf.indexOf(0x0a, offset)
+        if (nlIdx !== -1) {
+          const rawSegment = buf.subarray(offset, nlIdx)
+          offset = nlIdx + 1
+
+          if (discardingOversized) {
+            discardingOversized = false
+            continue
+          }
+
+          const segment = rawSegment.length > 0 && rawSegment[rawSegment.length - 1] === 0x0d
+            ? rawSegment.subarray(0, rawSegment.length - 1)
+            : rawSegment
+
+          if (bufferedBytes + segment.length > this.maxMessageBytes) {
+            chunks = []
+            bufferedBytes = 0
+            enqueueOversizedError()
+            continue
+          }
+
+          if (segment.length > 0) {
+            chunks.push(Buffer.from(segment))
+            bufferedBytes += segment.length
+          }
+          const line = bufferedBytes > 0 ? Buffer.concat(chunks, bufferedBytes).toString('utf8') : ''
+          chunks = []
+          bufferedBytes = 0
+          enqueueLine(line)
+        }
+        else {
+          const remaining = buf.subarray(offset)
+          offset = buf.length
+
+          if (discardingOversized) {
+            continue
+          }
+
+          if (bufferedBytes + remaining.length > this.maxMessageBytes) {
+            chunks = []
+            bufferedBytes = 0
+            discardingOversized = true
+            enqueueOversizedError()
+            continue
+          }
+
+          chunks.push(Buffer.from(remaining))
+          bufferedBytes += remaining.length
+        }
+      }
+    }
+
+    const cleanupListeners = (): void => {
+      input.removeListener('data', onData)
+      input.removeListener('end', onEnd)
+      input.removeListener('error', onError)
+      input.removeListener('close', onClose)
+    }
+
+    const onEnd = (): void => {
+      if (inputEnded) return
+      inputEnded = true
+      if (!isClosed && !discardingOversized && bufferedBytes > 0) {
+        const line = Buffer.concat(chunks, bufferedBytes).toString('utf8')
+        chunks = []
+        bufferedBytes = 0
+        enqueueLine(line)
+      }
+      else {
+        chunks = []
+        bufferedBytes = 0
+        discardingOversized = false
+      }
+      cleanupListeners()
+      void queue.finally(() => {
+        resolveClosed()
+      })
+    }
+
+    const onError = (): void => {
+      if (inputEnded) return
+      inputEnded = true
+      chunks = []
+      bufferedBytes = 0
+      discardingOversized = false
+      cleanupListeners()
+      void queue.finally(() => {
+        resolveClosed()
+      })
+    }
+
+    const onClose = (): void => {
+      if (inputEnded) return
+      inputEnded = true
+      chunks = []
+      bufferedBytes = 0
+      discardingOversized = false
+      cleanupListeners()
+      void queue.finally(() => {
+        resolveClosed()
+      })
+    }
+
+    input.on('data', onData)
+    input.on('end', onEnd)
+    input.on('error', onError)
+    input.on('close', onClose)
+    input.resume()
+
+    return {
+      close: () => {
+        if (isClosed) return
+        isClosed = true
+        chunks = []
+        bufferedBytes = 0
+        discardingOversized = false
+        cleanupListeners()
+        void queue.finally(() => {
+          resolveClosed()
+        })
+      },
+      closed,
+    }
   }
 }

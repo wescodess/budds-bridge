@@ -13,7 +13,9 @@ import {
   HttpBuddsMcpTransport,
   MOCK_FIXTURE_IDS,
   MockBuddsMcpTransport,
+  sanitizeBuddsMcpEndpointForDisplay,
   validateBuddsMcpEndpointUrl,
+  type BuddsMcpTransport,
 } from '../src/mcp/transport.js'
 import { CONFORMANCE_VALID_LOCAL_LAB_SUMMARY } from './helpers/four-lane-conformance.js'
 
@@ -256,14 +258,219 @@ describe('BuddsMcpStdioServer & MockBuddsMcpTransport (frozen budds.harness-mcp.
     expect(parsed1.result).toEqual({})
     expect(parsed2.result?.tools.map(t => t.name)).toEqual([...BUDDS_HARNESS_MCP_TOOLS])
   })
+  it('rejects explicit arguments: null on tools/call instead of coercing to {}', async () => {
+    const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport())
+    const res = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'budds_start_day', arguments: null },
+    })
+    expect(res?.error).toBeUndefined()
+    const result = res?.result as { isError: boolean, structuredContent: { error: { code: string, message: string } } }
+    expect(result.isError).toBe(true)
+    expect(result.structuredContent.error.code).toBe('invalid_input')
+    expect(result.structuredContent.error.message).toContain('arguments must be a JSON object')
+  })
+
+  it('returns sanitized JSON-RPC -32603 error on unexpected transport faults without reflecting raw error.message', async () => {
+    const secretDetail = 'secret-db-conn-string-do-not-reflect'
+    const faultyTransport: BuddsMcpTransport = {
+      mode: 'http',
+      lane: 'budds_bridge',
+      async callTool() {
+        throw new Error(`Unexpected crash: ${secretDetail}`)
+      },
+    }
+    const server = new BuddsMcpStdioServer(faultyTransport)
+    const res = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 100,
+      method: 'tools/call',
+      params: { name: 'budds_start_day', arguments: {} },
+    })
+    expect(res?.result).toBeUndefined()
+    expect(res?.error?.code).toBe(-32603)
+    expect(res?.error?.message).toBe('Internal server error')
+    expect(JSON.stringify(res)).not.toContain(secretDetail)
+  })
+
+  it('blocks Learn Standard #20 leaks inside BuddsHarnessContractError at the stdio boundary', async () => {
+    const canary = 'CANARY_STDIO_ERR_98765'
+    const leakyErrorTransport: BuddsMcpTransport = {
+      mode: 'http',
+      lane: 'budds_bridge',
+      async callTool() {
+        throw new BuddsHarnessContractError({
+          code: 'invalid_input',
+          message: `Failed because answerKey: "secret-answer-42" and ${canary}`,
+          retryable: false,
+        })
+      },
+    }
+    const server = new BuddsMcpStdioServer(leakyErrorTransport, { canaries: [canary] })
+    const res = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'tools/call',
+      params: { name: 'budds_start_day', arguments: {} },
+    })
+    expect(res?.result).toBeUndefined()
+    expect(res?.error?.code).toBe(-32001)
+    expect(res?.error?.message).toContain('Learn Standard #20')
+    expect(JSON.stringify(res)).not.toContain(canary)
+    expect(JSON.stringify(res)).not.toContain('secret-answer-42')
+  })
+
+  it('enforces bounded stdin line buffering (maxMessageBytes) and recovers cleanly for subsequent valid frames', async () => {
+    const server = new BuddsMcpStdioServer(new MockBuddsMcpTransport(), { maxMessageBytes: 128 })
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const lines: string[] = []
+    let buffer = ''
+    stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8')
+      const parts = buffer.split('\n')
+      buffer = parts.pop() ?? ''
+      for (const line of parts) {
+        if (line.trim()) lines.push(line)
+      }
+    })
+
+    const handle = server.startStdio(stdin, stdout)
+    // 1. Multi-chunk oversized frame without newline until the end
+    stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping","pad":"')
+    stdin.write('x'.repeat(200))
+    stdin.write('y'.repeat(200))
+    stdin.write('"}\n')
+    // 2. Single-chunk oversized frame followed immediately by a valid frame
+    stdin.write(`${'z'.repeat(256)}\n${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`)
+    stdin.end()
+
+    await handle.closed
+    handle.close()
+
+    expect(lines).toHaveLength(3)
+    const err0 = JSON.parse(lines[0]!) as { id: null, error?: { code: number, message: string } }
+    const err1 = JSON.parse(lines[1]!) as { id: null, error?: { code: number, message: string } }
+    const ok2 = JSON.parse(lines[2]!) as { id: number, result?: Record<string, unknown> }
+    expect(err0.error?.code).toBe(-32600)
+    expect(err0.error?.message).toContain('128 bytes')
+    expect(err1.error?.code).toBe(-32600)
+    expect(ok2.id).toBe(2)
+    expect(ok2.result).toEqual({})
+  })
+
+  it('keeps stdio queue healthy across transient write/handler faults and applies backpressure', async () => {
+    let pauseCalls = 0
+    let resumeCalls = 0
+    let callCount = 0
+    const slowTransport: BuddsMcpTransport = {
+      mode: 'mock',
+      lane: 'budds_bridge',
+      async callTool(toolName, args) {
+        callCount += 1
+        await new Promise(resolve => setTimeout(resolve, 10))
+        return new MockBuddsMcpTransport().callTool(toolName, args)
+      },
+    }
+    const server = new BuddsMcpStdioServer(slowTransport)
+    const originalHandle = server.handleMessage.bind(server)
+    let failHandleOnce = true
+    server.handleMessage = async (msg, ctx) => {
+      const req = msg as { id?: number }
+      if (req.id === 2 && failHandleOnce) {
+        failHandleOnce = false
+        throw new Error('simulated unexpected handler rejection')
+      }
+      return originalHandle(msg, ctx)
+    }
+
+    const stdin = new PassThrough()
+    const origPause = stdin.pause.bind(stdin)
+    const origResume = stdin.resume.bind(stdin)
+    stdin.pause = () => {
+      pauseCalls += 1
+      return origPause()
+    }
+    stdin.resume = () => {
+      resumeCalls += 1
+      return origResume()
+    }
+
+    const stdout = new PassThrough()
+    const lines: string[] = []
+    let buffer = ''
+    stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8')
+      const parts = buffer.split('\n')
+      buffer = parts.pop() ?? ''
+      for (const line of parts) {
+        if (line.trim()) lines.push(line)
+      }
+    })
+
+    const origWrite = stdout.write.bind(stdout)
+    let failWriteOnce = true
+    stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
+      if (failWriteOnce) {
+        failWriteOnce = false
+        throw new Error('transient EPIPE write fault')
+      }
+      return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest)
+    }) as typeof stdout.write
+
+    let unhandled: unknown = null
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      const handle = server.startStdio(stdin, stdout)
+      // Frame 1 triggers transient output.write throw
+      stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`)
+      // Frame 2 triggers unexpected handleMessage throw -> recovered as -32603
+      stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`)
+      // Frame 3 exercises async tool call + succeeds after both prior faults
+      stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'budds_start_day', arguments: {} },
+      })}\n`)
+      stdin.end()
+
+      await handle.closed
+      handle.close()
+    }
+    finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect(unhandled).toBeNull()
+    expect(callCount).toBe(1)
+    expect(pauseCalls).toBeGreaterThan(0)
+    expect(resumeCalls).toBeGreaterThan(0)
+    expect(lines).toHaveLength(2)
+    const parsed2 = JSON.parse(lines[0]!) as { id: number, error?: { code: number, message: string } }
+    const parsed3 = JSON.parse(lines[1]!) as { id: number, result?: { isError: boolean } }
+    expect(parsed2.id).toBe(2)
+    expect(parsed2.error?.code).toBe(-32603)
+    expect(parsed2.error?.message).toBe('Internal server error')
+    expect(parsed3.id).toBe(3)
+    expect(parsed3.result?.isError).toBe(false)
+  })
 })
 
 describe('HttpBuddsMcpTransport security hygiene, error mapping & fail-closed guards', () => {
-  it('validates endpoint URLs strictly (HTTPS or loopback 127.0.0.1/localhost only)', () => {
+  it('validates endpoint URLs strictly (HTTPS or loopback 127.0.0.1/localhost/[::1] only) and rejects bare ?/#', () => {
     expect(validateBuddsMcpEndpointUrl(BUDDS_REMOTE_MCP_ENDPOINT_URL)).toBe('https://mcp.budds.app/v1')
     expect(validateBuddsMcpEndpointUrl('https://mcp.budds.app/mcp/')).toBe('https://mcp.budds.app/mcp')
     expect(validateBuddsMcpEndpointUrl('http://127.0.0.1:8787')).toBe('http://127.0.0.1:8787')
     expect(validateBuddsMcpEndpointUrl('http://localhost:8787/')).toBe('http://localhost:8787')
+    expect(validateBuddsMcpEndpointUrl('http://[::1]:8787')).toBe('http://[::1]:8787')
+    expect(validateBuddsMcpEndpointUrl('http://[::1]:8787/')).toBe('http://[::1]:8787')
 
     const unsafeUrls = [
       'http://mcp.budds.app/v1',
@@ -272,13 +479,246 @@ describe('HttpBuddsMcpTransport security hygiene, error mapping & fail-closed gu
       'http://0.0.0.0:8787',
       'https://user:pass@mcp.budds.app/v1',
       'https://mcp.budds.app/v1?token=leak',
+      'https://mcp.budds.app/v1?',
       'https://mcp.budds.app/v1#frag',
+      'https://mcp.budds.app/v1#',
+      'http://[::1]:8787?',
+      'http://[::1]:8787#',
       'ftp://mcp.budds.app/v1',
       'not-a-url',
     ]
     for (const url of unsafeUrls) {
       expect(() => validateBuddsMcpEndpointUrl(url), `expected rejected: ${url}`).toThrow()
     }
+  })
+
+  it('sanitizes BUDDS_MCP_URL for CLI status display without ever printing credentials, query, or fragments', () => {
+    expect(sanitizeBuddsMcpEndpointForDisplay('https://mcp.budds.app/v1')).toBe('https://mcp.budds.app/v1')
+    expect(sanitizeBuddsMcpEndpointForDisplay('http://[::1]:8787/')).toBe('http://[::1]:8787')
+
+    const credDisplay = sanitizeBuddsMcpEndpointForDisplay('https://alice:top-secret-pw@mcp.budds.app/v1?token=leak123#frag456')
+    expect(credDisplay).toBe('https://mcp.budds.app/v1 (invalid BUDDS_MCP_URL)')
+    expect(credDisplay).not.toContain('alice')
+    expect(credDisplay).not.toContain('top-secret-pw')
+    expect(credDisplay).not.toContain('leak123')
+    expect(credDisplay).not.toContain('frag456')
+
+    const unparseable = sanitizeBuddsMcpEndpointForDisplay('not-a-url?secret=super_secret_token')
+    expect(unparseable).toBe('<invalid BUDDS_MCP_URL>')
+    expect(unparseable).not.toContain('super_secret_token')
+  })
+
+  it('passes redirect: error and explicitly rejects 301/302/307/308 responses fail-closed', async () => {
+    let observedRedirect: RequestInit['redirect']
+    const redirectStatuses = [301, 302, 307, 308] as const
+
+    for (const status of redirectStatuses) {
+      observedRedirect = undefined
+      const transport = new HttpBuddsMcpTransport({
+        endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+        accessToken: 'test-token',
+        fetchImpl: async (_url, init) => {
+          observedRedirect = init?.redirect
+          return new Response(null, {
+            status,
+            headers: { Location: 'https://evil.example/steal-token' },
+          })
+        },
+      })
+
+      await expect(
+        transport.callTool('budds_start_day', { energyMode: 'standard_25' }),
+      ).rejects.toMatchObject({
+        name: 'BuddsTransportError',
+        code: 'upstream_error',
+        status,
+        retryable: false,
+      })
+      expect(observedRedirect).toBe('error')
+    }
+  })
+
+  it('rejects token resolver faults and CR/LF header-injection tokens as non-retryable 401 unauthorized', async () => {
+    let fetchCalls = 0
+    const spyFetch: typeof fetch = async () => {
+      fetchCalls += 1
+      return new Response('{}', { status: 200 })
+    }
+
+    const throwingTransport = new HttpBuddsMcpTransport({
+      endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+      getAccessToken: async () => {
+        throw new Error('keychain locked: raw_secret_value_999')
+      },
+      fetchImpl: spyFetch,
+    })
+
+    let caughtErr: unknown
+    try {
+      await throwingTransport.callTool('budds_start_day', { energyMode: 'standard_25' })
+    }
+    catch (err) {
+      caughtErr = err
+    }
+    expect(caughtErr).toBeInstanceOf(BuddsTransportError)
+    expect(caughtErr).toMatchObject({ code: 'unauthorized', status: 401, retryable: false })
+    expect((caughtErr as Error).message).not.toContain('raw_secret_value_999')
+    expect(fetchCalls).toBe(0)
+
+    const badTokens = [
+      'valid-prefix\r\nX-Injected: evil',
+      'valid-prefix\nX-Injected: evil',
+      'valid-prefix\r',
+      'valid-prefix\n',
+    ]
+    for (const badToken of badTokens) {
+      const viaGetter = new HttpBuddsMcpTransport({
+        endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+        getAccessToken: () => badToken,
+        fetchImpl: spyFetch,
+      })
+      await expect(
+        viaGetter.callTool('budds_start_day', { energyMode: 'standard_25' }),
+      ).rejects.toMatchObject({ code: 'unauthorized', status: 401, retryable: false })
+
+      const viaStatic = new HttpBuddsMcpTransport({
+        endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+        accessToken: badToken,
+        fetchImpl: spyFetch,
+      })
+      await expect(
+        viaStatic.callTool('budds_start_day', { energyMode: 'standard_25' }),
+      ).rejects.toMatchObject({ code: 'unauthorized', status: 401, retryable: false })
+    }
+    expect(fetchCalls).toBe(0)
+  })
+
+  it('bounds HTTP response body size before JSON.parse (Content-Length header and streaming body)', async () => {
+    // 1. Oversized declared Content-Length
+    const declaredOversizeTransport = new HttpBuddsMcpTransport({
+      endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+      accessToken: 'test-token',
+      maxResponseBytes: 128,
+      fetchImpl: async () => new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Content-Length': '999999' },
+      }),
+    })
+    await expect(
+      declaredOversizeTransport.callTool('budds_start_day', { energyMode: 'standard_25' }),
+    ).rejects.toMatchObject({ code: 'invalid_response', status: 200, retryable: false })
+
+    // 2. Oversized chunked stream without Content-Length
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"padding":"'))
+        controller.enqueue(new TextEncoder().encode('a'.repeat(256)))
+        controller.enqueue(new TextEncoder().encode('"}'))
+        controller.close()
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const streamedOversizeTransport = new HttpBuddsMcpTransport({
+      endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+      accessToken: 'test-token',
+      maxResponseBytes: 128,
+      fetchImpl: async () => new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    })
+    await expect(
+      streamedOversizeTransport.callTool('budds_start_day', { energyMode: 'standard_25' }),
+    ).rejects.toMatchObject({ code: 'invalid_response', status: 200, retryable: false })
+    expect(cancelled).toBe(true)
+  })
+
+  it('blocks Learn Standard #20 leaks and reflected bearer tokens on upstream 4xx/5xx structured error responses', async () => {
+    const canary = 'CANARY_HTTP_ERR_SECRET_777'
+    const bearerToken = 'test-token-never-reflect'
+
+    // 1. Upstream 400 error message with #20 forbidden key
+    const forbiddenKeyErrServer = new BuddsMcpStdioServer(new HttpBuddsMcpTransport({
+      endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+      accessToken: bearerToken,
+      canaries: [canary],
+      fetchImpl: async () => new Response(JSON.stringify({
+        error: {
+          code: 'invalid_input',
+          message: 'Bad input; debug {"answerKey":"secret-42"}',
+          retryable: false,
+        },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } }),
+    }), { canaries: [canary] })
+
+    const resKeyLeak = await forbiddenKeyErrServer.handleMessage({
+      jsonrpc: '2.0',
+      id: 201,
+      method: 'tools/call',
+      params: { name: 'budds_start_day', arguments: {} },
+    })
+    expect(resKeyLeak?.error?.code).toBe(-32001)
+    expect(resKeyLeak?.error?.message).toContain('Learn Standard #20')
+    expect(JSON.stringify(resKeyLeak)).not.toContain('secret-42')
+    expect(JSON.stringify(resKeyLeak)).not.toContain('Bad input; debug')
+
+    // 2. Upstream 500 error message with secret canary
+    const canaryErrTransport = new HttpBuddsMcpTransport({
+      endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+      accessToken: bearerToken,
+      canaries: [canary],
+      fetchImpl: async () => new Response(JSON.stringify({
+        error: {
+          code: 'invalid_output',
+          message: `Upstream failure leaking ${canary}`,
+          retryable: false,
+        },
+      }), { status: 500, headers: { 'Content-Type': 'application/json' } }),
+    })
+    await expect(
+      canaryErrTransport.callTool('budds_start_day', {}),
+    ).rejects.toBeInstanceOf(SealedAssessmentLeakError)
+
+    const canaryErrServer = new BuddsMcpStdioServer(canaryErrTransport, { canaries: [canary] })
+    const resCanaryLeak = await canaryErrServer.handleMessage({
+      jsonrpc: '2.0',
+      id: 202,
+      method: 'tools/call',
+      params: { name: 'budds_start_day', arguments: {} },
+    })
+    expect(resCanaryLeak?.error?.code).toBe(-32001)
+    expect(JSON.stringify(resCanaryLeak)).not.toContain(canary)
+
+    // 3. Upstream 401/409 structured contract error reflecting the bearer token
+    const tokenReflectTransport = new HttpBuddsMcpTransport({
+      endpointUrl: BUDDS_REMOTE_MCP_ENDPOINT_URL,
+      accessToken: bearerToken,
+      fetchImpl: async () => new Response(JSON.stringify({
+        error: {
+          code: 'invalid_input',
+          message: `Rejected request for token ${bearerToken}`,
+          retryable: false,
+        },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } }),
+    })
+    await expect(
+      tokenReflectTransport.callTool('budds_start_day', {}),
+    ).rejects.toMatchObject({ code: 'invalid_response', status: 400, retryable: false })
+
+    const tokenReflectServer = new BuddsMcpStdioServer(tokenReflectTransport)
+    const resTokenReflect = await tokenReflectServer.handleMessage({
+      jsonrpc: '2.0',
+      id: 203,
+      method: 'tools/call',
+      params: { name: 'budds_start_day', arguments: {} },
+    })
+    expect(JSON.stringify(resTokenReflect)).not.toContain(bearerToken)
+    const errContent = (resTokenReflect?.result as { isError: boolean, structuredContent: { error: { code: string } } })
+    expect(errContent.isError).toBe(true)
+    expect(errContent.structuredContent.error.code).toBe('invalid_response')
   })
 
   it('short-circuits Learn Standard #12 caller identity injection BEFORE making any HTTP call', async () => {

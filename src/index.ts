@@ -131,10 +131,12 @@ export {
 
 export {
   BuddsTransportError,
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
   HttpBuddsMcpTransport,
   MOCK_BASE_NOW_MS,
   MOCK_FIXTURE_IDS,
   MockBuddsMcpTransport,
+  sanitizeBuddsMcpEndpointForDisplay,
   validateBuddsMcpEndpointUrl,
   type BuddsMcpCallContext,
   type BuddsMcpTransport,
@@ -147,7 +149,9 @@ export {
   BRIDGE_SERVER_NAME,
   BRIDGE_SERVER_VERSION,
   BuddsMcpStdioServer,
+  DEFAULT_MAX_STDIO_MESSAGE_BYTES,
   MCP_PROTOCOL_VERSION,
+  type BuddsMcpStdioHandle,
   type BuddsMcpStdioServerOptions,
   type JsonRpcRequest,
   type JsonRpcResponse,

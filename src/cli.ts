@@ -8,7 +8,11 @@ import {
 } from './contracts/mcp-v1.js'
 import { validateBuddsTrackV1 } from './contracts/track-v1.js'
 import { BRIDGE_SERVER_VERSION, BuddsMcpStdioServer } from './mcp/stdio-server.js'
-import { HttpBuddsMcpTransport, MockBuddsMcpTransport } from './mcp/transport.js'
+import {
+  HttpBuddsMcpTransport,
+  MockBuddsMcpTransport,
+  sanitizeBuddsMcpEndpointForDisplay,
+} from './mcp/transport.js'
 import { detectLocalProviders } from './providers/registry.js'
 
 const DEFAULT_MCP_URL = BUDDS_REMOTE_MCP_ENDPOINT_URL
@@ -64,7 +68,7 @@ async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === 'status') {
-    const endpoint = process.env.BUDDS_MCP_URL ?? DEFAULT_MCP_URL
+    const endpoint = sanitizeBuddsMcpEndpointForDisplay(process.env.BUDDS_MCP_URL ?? DEFAULT_MCP_URL)
     const hasToken = Boolean(process.env.BUDDS_ACCESS_TOKEN?.trim())
     const providers = await detectLocalProviders()
     const available = providers.filter(p => p.available).map(p => p.id)
